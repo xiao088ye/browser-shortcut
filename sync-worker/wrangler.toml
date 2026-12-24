@@ -1,0 +1,11 @@
+name = "directory-snapshot-sync"
+main = "index.js"
+compatibility_date = "2025-09-23"
+workers_dev = false
+
+[triggers]
+crons = ["*/2 * * * *"]
+
+[[kv_namespaces]]
+binding = "DIRECTORY_STATE"
+id = "fbb50028f36a4ef3881a7c3d208b03cb"

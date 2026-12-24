@@ -294,10 +294,6 @@
   var DEFAULT_PARENT_TARGET_FID = '0ed62c0a5f4a44d4bed2c3f5d6d177c4';
   var DIRECT_CHILDREN_PARENT_FIDS = new Set(['37e0458051094f4f94e9c80968440af6']);
   var FID_PATTERN = /^(0|[A-Za-z0-9_-]{1,128})$/;
-  var REQUEST_TIMEOUT = 12000;
-  var FIRST_TIMEOUT = 10000;
-  var REQUEST_BUDGET = 22000;
-  var RETRY_DELAY = 250;
   var SNAPSHOT_TIMEOUT = 12000;
   var SNAPSHOT_GENERATION = /^[A-Za-z0-9_-]{1,128}$/;
   var byId = function (id) { return document.getElementById(id); };
@@ -307,9 +303,7 @@
     retry: byId('retryBtn'), errorDirectory: byId('errorDirectoryLink'), loading: byId('loadingBox')
   };
   ui.errorDirectory.href = RESOURCE_DIRECTORY_URL;
-  var state = { path: [{ fid: '0', name: '全部文件' }], items: [], fetchedAt: null, seq: 0, controller: null, retryTimer: null, mode: 'home', fid: ENTRY_FOLDER_FID, rendered: false };
-  var latestOnline = new Map();
-  var latestHome = null;
+  var state = { path: [{ fid: '0', name: '全部文件' }], items: [], fetchedAt: null, fid: ENTRY_FOLDER_FID, rendered: false };
   var snapshot = null;
   var snapshotPromise = null;
 
@@ -357,15 +351,6 @@
       li.appendChild(button);
       ui.crumbs.appendChild(li);
     });
-  }
-  function showError(title, message) {
-    ui.errorTitle.textContent = title;
-    ui.errorText.textContent = message;
-    ui.rows.replaceChildren();
-    ui.rows.hidden = true;
-    ui.empty.hidden = true;
-    ui.loading.hidden = true;
-    ui.error.hidden = false;
   }
   function beginLoading() {
     state.rendered = false;
@@ -489,14 +474,6 @@
     if (item.kind === 'folder') return typeof item.fid === 'string' && FID_PATTERN.test(item.fid);
     return item.kind === 'file' && (item.size === null || (typeof item.size === 'number' && isFinite(item.size) && item.size >= 0));
   }
-  function validList(data, fid) {
-    return Boolean(data && data.format === 1 && data.folderId === fid && typeof data.fetchedAt === 'string' && !isNaN(Date.parse(data.fetchedAt)) && Array.isArray(data.items) && data.items.every(validItem));
-  }
-  function validHome(data) {
-    if (!data || data.format !== 2 || typeof data.folderId !== 'string' || !FID_PATTERN.test(data.folderId) || typeof data.fetchedAt !== 'string' || isNaN(Date.parse(data.fetchedAt)) || !Array.isArray(data.path) || !data.path.length) return false;
-    if (!data.path.every(function (crumb) { return Boolean(crumb && typeof crumb.name === 'string' && crumb.name && typeof crumb.fid === 'string' && FID_PATTERN.test(crumb.fid)); })) return false;
-    return data.path[0].fid === '0' && data.path[data.path.length - 1].fid === data.folderId && Array.isArray(data.items) && data.items.every(validItem);
-  }
   function validSnapshot(data) {
     if (!data || typeof data !== 'object' || Array.isArray(data) || data.format !== 3 || typeof data.generation !== 'string' || !SNAPSHOT_GENERATION.test(data.generation) || typeof data.capturedAt !== 'string' || isNaN(Date.parse(data.capturedAt))) return false;
     var dirs = data.directories;
@@ -523,22 +500,6 @@
     if (!entry || !listing) return null;
     return { items: listing.items, fetchedAt: listing.fetchedAt, path: [{ fid: '0', name: '全部文件' }, { fid: ENTRY_FOLDER_FID, name: entry.name }] };
   }
-  function failureTitle(code, status) {
-    if (code === 'UPSTREAM_TIMEOUT' || code === 'CLIENT_TIMEOUT') return '读取目录超时了';
-    if (code === 'UPSTREAM_BUSY') return '目录服务正忙';
-    if (code === 'NETWORK_ERROR') return '无法连接目录服务';
-    if (status >= 400 && status < 500) return '请求没有成功';
-    return '暂时无法读取目录';
-  }
-
-  function rememberOnline(fid, items, fetchedAt) { latestOnline.set(fid, { items: items, fetchedAt: fetchedAt }); }
-  function localDirectory(fid, isHome) {
-    if (isHome && latestHome) return latestHome;
-    var remembered = latestOnline.get(fid);
-    if (remembered) return remembered;
-    var published = snapshotListing(fid);
-    return published ? { items: published.items, fetchedAt: published.fetchedAt } : null;
-  }
   function loadSnapshot() {
     if (snapshotPromise) return snapshotPromise;
     var controller = new AbortController();
@@ -557,133 +518,51 @@
       .catch(function () { window.clearTimeout(timer); return null; });
     return snapshotPromise;
   }
-  function adoptSnapshot() {
-    if (!snapshot || state.rendered) return false;
-    var remembered = state.mode === 'home' ? latestHome : latestOnline.get(state.fid);
-    if (remembered) return false;
-    var local = state.mode === 'home' ? snapshotHome() : snapshotListing(state.fid);
-    if (!local) return false;
-    if (state.mode === 'home') state.path = local.path.map(function (crumb) { return { fid: crumb.fid, name: crumb.name }; });
-    state.items = local.items;
-    state.fetchedAt = local.fetchedAt || null;
-    updateNav();
+  function displayFolder(fid) {
+    var listing = snapshotListing(fid);
+    if (!listing) return false;
+    state.fid = fid;
+    state.items = listing.items;
+    state.fetchedAt = listing.fetchedAt || null;
     renderDirectory();
     return true;
   }
-  function finalLiveFailure(seq) {
-    if (seq !== state.seq) return;
-    state.controller = null;
-    if (state.rendered) return;
-    var ready = snapshotPromise || loadSnapshot();
-    ready.then(function () {
-      if (seq !== state.seq || state.rendered) return;
-      adoptSnapshot();
-      if (state.rendered) return;
-      state.items = [];
-      state.fetchedAt = null;
-      window.location.replace(resourceDirectoryUrl(ENTRY_FOLDER_FID));
-    });
-  }
-
-  function startRequest(url, fid, isHome) {
-    if (state.controller) state.controller.abort();
-    if (state.retryTimer) { window.clearTimeout(state.retryTimer); state.retryTimer = null; }
-    var seq = state.seq + 1;
-    state.seq = seq;
-    state.mode = isHome ? 'home' : 'folder';
-    state.fid = isHome ? ENTRY_FOLDER_FID : fid;
-    state.items = [];
-    state.fetchedAt = null;
-    var local = localDirectory(fid, isHome);
-    if (local) {
-      if (isHome && local.path) state.path = local.path.map(function (crumb) { return { fid: crumb.fid, name: crumb.name }; });
-      state.items = local.items;
-      state.fetchedAt = local.fetchedAt || null;
-      updateNav();
-      renderDirectory();
-    } else {
-      updateNav();
-      beginLoading();
-    }
-    var deadline = Date.now() + REQUEST_BUDGET;
-    function current() { return seq === state.seq; }
-    function attempt(number) {
-      if (!current()) return;
-      state.retryTimer = null;
-      var remaining = deadline - Date.now();
-      if (remaining <= 0) { finalLiveFailure(seq); return; }
-      var controller = new AbortController();
-      var timedOut = false;
-      state.controller = controller;
-      var limit = number === 1 ? FIRST_TIMEOUT : REQUEST_TIMEOUT;
-      var timer = window.setTimeout(function () { timedOut = true; controller.abort(); }, Math.min(limit, remaining));
-      fetch(url, { method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-store', signal: controller.signal })
-        .then(function (response) {
-          if (!response.ok) {
-            return response.json().catch(function () { return null; }).then(function (body) {
-              var apiError = body && body.error;
-              throw { requestError: true, status: response.status, code: apiError && apiError.code, message: apiError && apiError.message };
-            });
-          }
-          return response.json().catch(function () { throw { badResponse: true }; });
-        })
-        .then(function (data) {
-          if (!current()) return;
-          if (!(isHome ? validHome(data) : validList(data, fid))) throw { badResponse: true };
-          window.clearTimeout(timer);
-          state.controller = null;
-          if (isHome) {
-            var homePath = data.path.map(function (crumb) { return { fid: crumb.fid, name: crumb.name }; });
-            state.path = homePath;
-            latestHome = { items: data.items, fetchedAt: data.fetchedAt, path: homePath };
-          }
-          rememberOnline(isHome ? data.folderId : fid, data.items, data.fetchedAt);
-          state.items = data.items;
-          state.fetchedAt = data.fetchedAt;
-          updateNav();
-          renderDirectory();
-        })
-        .catch(function (error) {
-          window.clearTimeout(timer);
-          if (!current() || (!timedOut && controller.signal.aborted)) return;
-          state.controller = null;
-          if (number < 2 && !(error && error.badResponse) && deadline - Date.now() > RETRY_DELAY + 500) {
-            state.retryTimer = window.setTimeout(function () { if (current()) attempt(number + 1); }, RETRY_DELAY);
-            return;
-          }
-          finalLiveFailure(seq);
-        });
-    }
-    attempt(1);
-  }
-  function loadHome() {
-    state.path = [{ fid: '0', name: '全部文件' }];
-    startRequest(API_BASE + '/home', ENTRY_FOLDER_FID, true);
-  }
-  function loadFolder(fid) { startRequest(API_BASE + '/list?fid=' + encodeURIComponent(fid), fid, false); }
   function enterFolder(item) {
     if (!item || item.kind !== 'folder' || !item.fid) return;
-    state.path.push({ fid: item.fid, name: item.name });
-    loadFolder(item.fid);
+    var previous = state.path;
+    state.path = previous.concat([{ fid: item.fid, name: item.name }]);
+    if (!displayFolder(item.fid)) { state.path = previous; return; }
+    updateNav();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
   function goToCrumb(index) {
     if (index < 0 || index >= state.path.length - 1) return;
-    state.path = state.path.slice(0, index + 1);
-    loadFolder(state.path[state.path.length - 1].fid);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    var previous = state.path;
+    state.path = previous.slice(0, index + 1);
+    if (!displayFolder(state.path[index].fid)) { state.path = previous; return; }
+    updateNav();
   }
-  ui.back.addEventListener('click', function () {
-    if (state.path.length <= 1) return;
-    state.path.pop();
-    loadFolder(state.path[state.path.length - 1].fid);
+  ui.back.addEventListener('click', function () { goToCrumb(state.path.length - 2); });
+  function leaveViewer() {
+    state.items = [];
+    state.fetchedAt = null;
+    state.rendered = false;
+    ui.rows.replaceChildren();
+    ui.rows.hidden = true;
+    ui.empty.hidden = true;
+    ui.loading.hidden = true;
+    ui.error.hidden = true;
+    window.location.replace(resourceDirectoryUrl(ENTRY_FOLDER_FID));
+  }
+  beginLoading();
+  loadSnapshot().then(function (data) {
+    if (!data) { leaveViewer(); return; }
+    var home = snapshotHome();
+    if (!home) { leaveViewer(); return; }
+    state.path = home.path.map(function (crumb) { return { fid: crumb.fid, name: crumb.name }; });
+    updateNav();
+    if (!displayFolder(ENTRY_FOLDER_FID)) leaveViewer();
   });
-  ui.retry.addEventListener('click', function () {
-    if (state.mode === 'home') loadHome();
-    else if (state.path.length) loadFolder(state.path[state.path.length - 1].fid);
-  });
-  loadSnapshot().then(function () { adoptSnapshot(); });
-  loadHome();
 })();
 </script>
 </body>

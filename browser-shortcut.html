@@ -502,20 +502,53 @@
   }
   function loadSnapshot() {
     if (snapshotPromise) return snapshotPromise;
-    var controller = new AbortController();
-    var timer = window.setTimeout(function () { controller.abort(); }, SNAPSHOT_TIMEOUT);
-    snapshotPromise = fetch(API_BASE + '/snapshot', { method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-cache', signal: controller.signal })
-      .then(function (response) {
-        if (!response.ok) throw new Error('snapshot');
-        return response.json();
-      })
-      .then(function (data) {
-        if (!validSnapshot(data)) throw new Error('snapshot');
-        window.clearTimeout(timer);
-        snapshot = data;
-        return data;
-      })
-      .catch(function () { window.clearTimeout(timer); return null; });
+    snapshotPromise = new Promise(function (resolve) {
+      var settled = false;
+      var retryTimer = null;
+      var attempts = 0;
+      var deadline = Date.now() + SNAPSHOT_TIMEOUT;
+      function finish(value) {
+        if (settled) return;
+        settled = true;
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+        resolve(value);
+      }
+      function retryableError(retry) {
+        var error = new Error('snapshot');
+        error.retryable = retry;
+        return error;
+      }
+      function attempt() {
+        if (settled) return;
+        attempts += 1;
+        var remaining = deadline - Date.now();
+        if (remaining <= 0) { finish(null); return; }
+        var controller = new AbortController();
+        var attemptTimer = window.setTimeout(function () { controller.abort(); }, remaining);
+        fetch(API_BASE + '/snapshot', { method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-cache', signal: controller.signal })
+          .then(function (response) {
+            if (!response.ok) {
+              throw retryableError(response.status === 408 || response.status === 429 || response.status >= 500);
+            }
+            return response.json();
+          })
+          .then(function (data) {
+            window.clearTimeout(attemptTimer);
+            if (settled) return;
+            if (Date.now() >= deadline || !validSnapshot(data)) { finish(null); return; }
+            snapshot = data;
+            finish(data);
+          })
+          .catch(function (error) {
+            window.clearTimeout(attemptTimer);
+            if (settled) return;
+            var remainingAfter = deadline - Date.now();
+            if (!error || error.retryable === false || attempts >= 2 || remainingAfter <= 0) { finish(null); return; }
+            retryTimer = window.setTimeout(function () { retryTimer = null; attempt(); }, Math.min(120, remainingAfter));
+          });
+      }
+      attempt();
+    });
     return snapshotPromise;
   }
   function displayFolder(fid) {
